@@ -358,9 +358,8 @@ def test_build_marketplace_preserves_archive_exec_bit(tmp_path: Path):
 
 def test_build_marketplace_strips_wrapper_despite_macosx_noise(tmp_path: Path):
     """Finder-zipped archives on macOS include __MACOSX/ at root. Without
-    filtering, _common_top_level returns '' because not all members share
-    the wrapper prefix, so support files end up nested inside skill_dir at
-    skill_dir/<wrapper>/scripts/... instead of skill_dir/scripts/..."""
+    root binding, metadata outside the selected wrapper can prevent
+    proper support extraction at skill_dir/scripts/..."""
     source = tmp_path / "src"
     source.mkdir()
     archive = source / "finderzip.skill"
@@ -445,6 +444,57 @@ def test_duplicate_chosen_definition_path_is_ambiguous(tmp_path: Path):
         zf.writestr("SKILL.md", "---\nname: first\ndescription: first\n---\n")
         with pytest.warns(UserWarning, match="Duplicate name"):
             zf.writestr("SKILL.md", "---\nname: second\ndescription: second\n---\n")
+    assert collect_skills(tmp_path, warn=warnings.append) == []
+    assert len(warnings) == 1
+    assert "ambiguous" in warnings[0]
+
+
+def test_chosen_wrapped_definition_binds_support_root_despite_other_root_members(tmp_path: Path):
+    source = tmp_path / "src"
+    source.mkdir()
+    with zipfile.ZipFile(source / "mixed.skill", "w") as zf:
+        zf.writestr("NOTSKILL.md", "---\nname: decoy\ndescription: not skill\n---\n")
+        zf.writestr("unrelated.txt", "not a selected sibling")
+        zf.writestr("wrapper/SKILL.md", "---\nname: wrapped\ndescription: selected\n---\n")
+        zf.writestr("wrapper/references/guide.txt", "selected sibling")
+    output = tmp_path / "out"
+    skills = build_marketplace(
+        source=source, output=output, marketplace_name="m",
+        marketplace_description="d", owner=Owner(name="t"),
+    )
+    assert [s.name for s in skills] == ["wrapped"]
+    plugin = output / "plugins/wrapped/skills/wrapped"
+    assert (plugin / "references/guide.txt").read_text() == "selected sibling"
+    assert not (plugin / "wrapper").exists()
+    assert not (plugin / "unrelated.txt").exists()
+
+
+@pytest.mark.parametrize("root", ["././SKILL.md", "./SKILL.md"])
+def test_archive_depth_uses_normalized_posix_path(tmp_path: Path, root: str):
+    source = tmp_path / "src"
+    source.mkdir()
+    with zipfile.ZipFile(source / "normalized.skill", "w") as zf:
+        zf.writestr("z/SKILL.md", "---\nname: nested\ndescription: decoy\n---\n")
+        zf.writestr(root, "---\nname: root\ndescription: chosen\n---\n")
+        zf.writestr("./references/guide.txt", "selected sibling")
+    output = tmp_path / "out"
+    skills = build_marketplace(
+        source=source, output=output, marketplace_name="m",
+        marketplace_description="d", owner=Owner(name="t"),
+    )
+    assert [s.name for s in skills] == ["root"]
+    assert (output / "plugins/root/skills/root/references/guide.txt").read_text() == "selected sibling"
+
+
+@pytest.mark.parametrize("first,second", [
+    ("SKILL.md", "./SKILL.md"),
+    ("wrapper/SKILL.md", "wrapper//./SKILL.md"),
+])
+def test_normalized_duplicate_definition_aliases_are_refused(tmp_path: Path, first: str, second: str):
+    warnings = []
+    with zipfile.ZipFile(tmp_path / "alias.skill", "w") as zf:
+        zf.writestr(first, "---\nname: first\ndescription: first\n---\n")
+        zf.writestr(second, "---\nname: second\ndescription: second\n---\n")
     assert collect_skills(tmp_path, warn=warnings.append) == []
     assert len(warnings) == 1
     assert "ambiguous" in warnings[0]

@@ -23,6 +23,7 @@ class Skill:
     # plugin wrapper.
     package_dir: Path | None = None
     archive_path: Path | None = None
+    archive_skill_path: PurePosixPath | None = None
 
 
 # Files/dirs we never want to copy from a skill's source into its plugin
@@ -83,29 +84,39 @@ def parse_frontmatter(skill_md: str) -> dict[str, str]:
     return meta
 
 
+# Finder metadata and hidden/cache noise cannot define or belong to a skill.
+_TOP_LEVEL_NOISE = frozenset({"__MACOSX", ".DS_Store"})
+
+
+def _archive_member_path(name: str) -> PurePosixPath | None:
+    """Normalize a ZIP member, refusing paths that must not be extracted."""
+    member = PurePosixPath(name)
+    if (not member.parts or member.is_absolute() or ".." in member.parts
+            or any(_is_ignored(part) or part in _TOP_LEVEL_NOISE
+                   for part in member.parts)):
+        return None
+    return member
+
+
 def _load_from_archive(path: Path) -> Skill:
     with zipfile.ZipFile(path) as zf:
-        # ZIP members use POSIX paths regardless of host OS. Prefer the root
-        # or shallowest exact SKILL.md, not an arbitrary archive-order suffix
-        # match (e.g. docs/SKILL.md, NOTSKILL.md, or Finder metadata).
+        # ZIP member names are POSIX paths regardless of host OS. Normalize
+        # aliases like ./SKILL.md before comparing depth or identity.
         candidates = []
         for info in zf.infolist():
-            member = PurePosixPath(info.filename)
-            if (info.is_dir() or member.name != "SKILL.md"
-                    or member.is_absolute() or ".." in member.parts
-                    or any(_is_ignored(part) or part in _TOP_LEVEL_NOISE
-                           for part in member.parts[:-1])):
+            member = _archive_member_path(info.filename)
+            if info.is_dir() or member is None or member.name != "SKILL.md":
                 continue
-            candidates.append(info)
-        candidates.sort(key=lambda info: (info.filename.count("/"), info.filename))
+            candidates.append((member, info))
+        candidates.sort(key=lambda candidate: (len(candidate[0].parts), candidate[0].as_posix()))
         if not candidates:
             raise ValueError(f"{path}: no SKILL.md in archive")
-        selected = candidates[0]
-        # Duplicate entries of the selected name are not a stable definition:
-        # ZipFile.read(name) would silently choose the last archive entry.
-        if sum(info.filename == selected.filename for info in candidates) != 1:
+        selected, info = candidates[0]
+        # Distinct ZIP entries can normalize to the same chosen definition
+        # (including repeated raw names); no order-dependent winner is safe.
+        if sum(member == selected for member, _ in candidates) != 1:
             raise ValueError(f"{path}: ambiguous duplicate SKILL.md in archive")
-        skill_md = zf.read(selected).decode("utf-8")
+        skill_md = zf.read(info).decode("utf-8")
     meta = parse_frontmatter(skill_md)
     return Skill(
         name=meta["name"],
@@ -113,6 +124,7 @@ def _load_from_archive(path: Path) -> Skill:
         skill_md=skill_md,
         source_hint=str(path),
         archive_path=path,
+        archive_skill_path=selected,
     )
 
 
@@ -194,84 +206,45 @@ def _copy_supporting_from_package(pkg_dir: Path, skill_dir: Path) -> None:
             shutil.copy2(entry, dest)
 
 
-def _copy_supporting_from_archive(archive_path: Path, skill_dir: Path) -> None:
-    """Extract archive contents into skill_dir except SKILL.md and noise.
+def _copy_supporting_from_archive(
+    archive_path: Path, skill_dir: Path, selected: PurePosixPath
+) -> None:
+    """Copy siblings below the selected definition's normalized archive root.
 
-    Archive layouts vary: some have a single top-level wrapper dir (common
-    when zipped from a package), others are flat. We strip a single common
-    top-level dir when every member shares it so the output matches the
-    package-loaded layout (SKILL.md at skill_dir root, siblings next to it).
-
-    Security: validates each destination path stays inside skill_dir. A
-    malicious `.skill` archive could otherwise write outside the target via
-    `../` traversal (Zip Slip / CWE-22). This matters: marketplaces exist to
-    ingest third-party skills, which is exactly the attack surface.
+    A stray root document or noise must not collapse a wrapped skill's root
+    or cause unrelated archive trees to become its supporting files.
+    Preserve existing containment and native-path checks before writing.
     """
+    root = selected.parent
     skill_dir_resolved = skill_dir.resolve()
     with zipfile.ZipFile(archive_path) as zf:
-        members = [m for m in zf.namelist() if not m.endswith("/")]
-        if not members:
-            return
-        prefix = _common_top_level(members)
-        for member in members:
-            rel = member[len(prefix):] if prefix else member
-            if not rel or rel.endswith("SKILL.md") or _is_ignored(Path(rel).name):
+        for info in zf.infolist():
+            member = _archive_member_path(info.filename)
+            if info.is_dir() or member is None:
                 continue
-            if any(_is_ignored(part) for part in Path(rel).parts):
+            try:
+                rel = member.relative_to(root)
+            except ValueError:
+                continue  # outside the selected skill's tree
+            if not rel.parts or rel.name.endswith("SKILL.md"):
                 continue
-            # Reject path-traversal attempts up front; then double-check with
-            # a resolved-path containment test in case symlinks or odd
-            # normalization let something through the part-based check.
-            if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            native_rel = Path(rel.as_posix())
+            # Reject traversal in both ZIP/POSIX and host-native syntax,
+            # then confirm resolved destination containment as before.
+            if native_rel.is_absolute() or ".." in native_rel.parts:
                 continue
-            dest = skill_dir / rel
+            dest = skill_dir / native_rel
             try:
                 dest.resolve().relative_to(skill_dir_resolved)
             except ValueError:
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
-            info = zf.getinfo(member)
-            with zf.open(member) as src, open(dest, "wb") as out:
+            with zf.open(info) as src, open(dest, "wb") as out:
                 shutil.copyfileobj(src, out)
-            # zip stores Unix mode bits in external_attr >> 16. copyfileobj
-            # doesn't preserve them, so shell scripts would ship
-            # non-executable. Apply the stored mode when present.
+            # Preserve the stored Unix mode, including shell script exec bits.
             mode = (info.external_attr >> 16) & 0o777
             if mode:
                 dest.chmod(mode)
-
-
-# Top-level entries the archive may contain that shouldn't count when
-# computing the shared wrapper prefix. macOS Finder zips include __MACOSX/
-# alongside the real wrapper; a stray README at root is also common. Without
-# this filter, one stray entry collapses the prefix to empty and every
-# extracted file ends up nested inside the wrapper dir instead of flat.
-_TOP_LEVEL_NOISE = frozenset({"__MACOSX", ".DS_Store"})
-
-
-def _common_top_level(names: list[str]) -> str:
-    """Return the shared top-level dir (including trailing slash) or '' if none.
-
-    Ignores standard noise entries (`__MACOSX`, `.DS_Store`) when deciding
-    whether a prefix is shared — Finder-zipped archives on macOS would
-    otherwise always defeat prefix stripping.
-    """
-    def _top(name: str) -> str:
-        slash = name.find("/")
-        return name if slash == -1 else name[:slash]
-
-    def _is_noise(name: str) -> bool:
-        return _top(name) in _TOP_LEVEL_NOISE
-
-    signal = [n for n in names if not _is_noise(n)]
-    if not signal:
-        return ""
-    first = signal[0]
-    slash = first.find("/")
-    if slash == -1:
-        return ""
-    prefix = first[: slash + 1]
-    return prefix if all(n.startswith(prefix) for n in signal) else ""
 
 
 def _write_plugin(
@@ -290,7 +263,9 @@ def _write_plugin(
     if skill.package_dir is not None:
         _copy_supporting_from_package(skill.package_dir, skill_dir)
     elif skill.archive_path is not None:
-        _copy_supporting_from_archive(skill.archive_path, skill_dir)
+        if skill.archive_skill_path is None:
+            raise ValueError("archive skill definition was not selected")
+        _copy_supporting_from_archive(skill.archive_path, skill_dir, skill.archive_skill_path)
     plugin_json: dict[str, object] = {
         "name": skill.name,
         "version": version,
