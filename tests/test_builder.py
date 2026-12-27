@@ -391,3 +391,60 @@ def test_build_marketplace_strips_wrapper_despite_macosx_noise(tmp_path: Path):
     assert not (skill_dir / "wrapper").exists()
     # __MACOSX noise must not survive.
     assert not any(p.name == "__MACOSX" for p in skill_dir.rglob("*"))
+
+
+@pytest.mark.parametrize("prefix", ["", "wrapper/"])
+@pytest.mark.parametrize("nested_first", [True, False])
+def test_archive_uses_shallowest_definition_independent_of_member_order(
+    tmp_path: Path, prefix: str, nested_first: bool
+):
+    source = tmp_path / "src"
+    source.mkdir()
+    root = (prefix + "SKILL.md", "---\nname: chosen-skill\ndescription: real\n---\n")
+    nested = (prefix + "docs/SKILL.md", "---\nname: documentation-skill\ndescription: fixture\n---\n")
+    with zipfile.ZipFile(source / "multi.skill", "w") as zf:
+        for name, body in ([nested, root] if nested_first else [root, nested]):
+            zf.writestr(name, body)
+        zf.writestr(prefix + "references/guide.txt", "invented sibling text")
+    output = tmp_path / "out"
+    skills = build_marketplace(
+        source=source, output=output, marketplace_name="m",
+        marketplace_description="d", owner=Owner(name="t"),
+    )
+    assert [s.name for s in skills] == ["chosen-skill"]
+    plugin = output / "plugins" / "chosen-skill" / "skills" / "chosen-skill"
+    assert (plugin / "SKILL.md").read_text() == root[1]
+    assert (plugin / "references/guide.txt").read_text() == "invented sibling text"
+    manifest = json.loads((output / ".claude-plugin/marketplace.json").read_text())
+    assert [p["name"] for p in manifest["plugins"]] == ["chosen-skill"]
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_same_depth_definitions_have_stable_lexical_tie_break(tmp_path: Path, reverse: bool):
+    candidates = [
+        ("a/SKILL.md", "---\nname: a-skill\ndescription: a\n---\n"),
+        ("z/SKILL.md", "---\nname: z-skill\ndescription: z\n---\n"),
+    ]
+    with zipfile.ZipFile(tmp_path / "tie.skill", "w") as zf:
+        for name, body in (reversed(candidates) if reverse else candidates):
+            zf.writestr(name, body)
+    assert [s.name for s in collect_skills(tmp_path)] == ["a-skill"]
+
+
+def test_archive_definition_matches_exact_basename_not_suffix_or_noise(tmp_path: Path):
+    with zipfile.ZipFile(tmp_path / "decoy.skill", "w") as zf:
+        for name in ("NOTSKILL.md", "._SKILL.md", "__MACOSX/SKILL.md"):
+            zf.writestr(name, "---\nname: decoy\ndescription: not a definition\n---\n")
+        zf.writestr("wrapper/SKILL.md", "---\nname: real-skill\ndescription: real\n---\n")
+    assert [s.name for s in collect_skills(tmp_path)] == ["real-skill"]
+
+
+def test_duplicate_chosen_definition_path_is_ambiguous(tmp_path: Path):
+    warnings = []
+    with zipfile.ZipFile(tmp_path / "duplicate.skill", "w") as zf:
+        zf.writestr("SKILL.md", "---\nname: first\ndescription: first\n---\n")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            zf.writestr("SKILL.md", "---\nname: second\ndescription: second\n---\n")
+    assert collect_skills(tmp_path, warn=warnings.append) == []
+    assert len(warnings) == 1
+    assert "ambiguous" in warnings[0]

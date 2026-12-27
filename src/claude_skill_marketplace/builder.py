@@ -7,7 +7,7 @@ import shutil
 import sys
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable
 
 
@@ -85,10 +85,27 @@ def parse_frontmatter(skill_md: str) -> dict[str, str]:
 
 def _load_from_archive(path: Path) -> Skill:
     with zipfile.ZipFile(path) as zf:
-        name = next((n for n in zf.namelist() if n.endswith("SKILL.md")), None)
-        if name is None:
+        # ZIP members use POSIX paths regardless of host OS. Prefer the root
+        # or shallowest exact SKILL.md, not an arbitrary archive-order suffix
+        # match (e.g. docs/SKILL.md, NOTSKILL.md, or Finder metadata).
+        candidates = []
+        for info in zf.infolist():
+            member = PurePosixPath(info.filename)
+            if (info.is_dir() or member.name != "SKILL.md"
+                    or member.is_absolute() or ".." in member.parts
+                    or any(_is_ignored(part) or part in _TOP_LEVEL_NOISE
+                           for part in member.parts[:-1])):
+                continue
+            candidates.append(info)
+        candidates.sort(key=lambda info: (info.filename.count("/"), info.filename))
+        if not candidates:
             raise ValueError(f"{path}: no SKILL.md in archive")
-        skill_md = zf.read(name).decode("utf-8")
+        selected = candidates[0]
+        # Duplicate entries of the selected name are not a stable definition:
+        # ZipFile.read(name) would silently choose the last archive entry.
+        if sum(info.filename == selected.filename for info in candidates) != 1:
+            raise ValueError(f"{path}: ambiguous duplicate SKILL.md in archive")
+        skill_md = zf.read(selected).decode("utf-8")
     meta = parse_frontmatter(skill_md)
     return Skill(
         name=meta["name"],
